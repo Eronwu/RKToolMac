@@ -281,7 +281,7 @@ ADB_USE_SU=0
 adb_get_root() {
     # Check if already running as root
     local id_res
-    id_res=$(adb_cmd shell id 2>/dev/null) || true
+    id_res=$(adb_cmd shell id 2>/dev/null || true)
     if echo "$id_res" | grep -q "uid=0"; then
         ADB_USE_SU=0
         return 0
@@ -289,11 +289,11 @@ adb_get_root() {
 
     # Try adb root
     local r
-    r=$(adb_cmd root 2>&1) || true
+    r=$(adb_cmd root 2>&1 || true)
     if echo "$r" | grep -qiE "restarting|already running"; then
         sleep 1
         adb_cmd wait-for-device 2>/dev/null || true
-        id_res=$(adb_cmd shell id 2>/dev/null) || true
+        id_res=$(adb_cmd shell id 2>/dev/null || true)
         if echo "$id_res" | grep -q "uid=0"; then
             ADB_USE_SU=0
             return 0
@@ -301,7 +301,7 @@ adb_get_root() {
     fi
 
     # Try su
-    r=$(adb_cmd shell "su -c id" 2>/dev/null) || true
+    r=$(adb_cmd shell "su -c id" 2>/dev/null || true)
     if echo "$r" | grep -q "uid=0"; then
         ADB_USE_SU=1
         return 0
@@ -309,7 +309,7 @@ adb_get_root() {
 
     warn "No root access (neither adb root nor su). Write/Read may fail."
     ADB_USE_SU=0
-    return 1
+    return 0
 }
 
 adb_exec() {
@@ -479,11 +479,12 @@ adb_push_tool() {
 
     # Check if tool on device matches local hash
     local need_push=1
-    local local_hash remote_hash
-    local_hash=$(shasum -a 256 "$ADB_TOOL_SRC" 2>/dev/null | awk '{print $1}')
-    remote_hash=$(adb_cmd shell "sha256sum $ADB_TOOL_REMOTE 2>/dev/null" | awk '{print $1}')
+    local local_hash=""
+    local remote_hash=""
+    local_hash=$(shasum -a 256 "$ADB_TOOL_SRC" 2>/dev/null | awk '{print $1}' || true)
+    remote_hash=$(adb_cmd shell "sha256sum $ADB_TOOL_REMOTE 2>/dev/null" 2>/dev/null | awk '{print $1}' || true)
 
-    if [[ -n "$local_hash" && "$local_hash" == "$remote_hash" ]]; then
+    if [[ -n "$local_hash" && -n "$remote_hash" && "$local_hash" == "$remote_hash" ]]; then
         need_push=0
     fi
 
@@ -495,7 +496,7 @@ adb_push_tool() {
     if [[ $DRY_RUN -eq 1 ]]; then
         echo "[DRY-RUN] adb push $ADB_TOOL_SRC $ADB_TOOL_REMOTE"
         echo "[DRY-RUN] adb shell chmod +x $ADB_TOOL_REMOTE"
-        return
+        return 0
     fi
 
     adb_cmd push "$ADB_TOOL_SRC" "$ADB_TOOL_REMOTE" 2>&1
