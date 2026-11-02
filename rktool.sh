@@ -1,15 +1,18 @@
 #!/bin/bash
 #
 # rktool.sh - Unified Rockchip SN/MAC Writer for macOS
+# Version 2.0
 #
 # Auto-detects device mode and routes to the appropriate writer:
 #
 #   Burn mode (Maskrom/Loader):  Uses upgrade_tool + gen_vendor_storage.py
 #     - Writes SN + MAC to eMMC vendor_storage (LBA 7168) in one pass
-#     - No Android boot required; ideal for production line
+#     - No Android boot required; ideal for production line & unbricking
 #
 #   ADB mode (Android booted):   Pushes rk_write_tool to device and executes
 #     - Writes SN + MAC via /dev/vendor_storage ioctl
+#     - Automatically verifies write by reading back via VENDOR_READ_IO
+#     - Reads both hardware vendor storage and running OS boot properties
 #     - Requires root (adb root or su)
 #
 # Usage:
@@ -18,6 +21,7 @@
 #   ./rktool.sh --wifi ... --lan ... --bt ...                     # MAC only
 #   ./rktool.sh --sn 02000001 --wifi ... --verify                 # Write + verify
 #   ./rktool.sh --read                                           # Read & display current values
+#   ./rktool.sh --backup                                         # Backup vendor storage
 #   ./rktool.sh --sn 02000001 --reboot                           # Write + reboot
 #   ./rktool.sh --sn 02000001 --flash update.img                  # Write + flash firmware
 #   ./rktool.sh --sn 02000001 --dry-run                           # Preview only
@@ -28,7 +32,9 @@
 #   --lan <MAC>            Write LAN (Ethernet) MAC address
 #   --bt <MAC>             Write Bluetooth MAC address
 #   --read                 Read and display current vendor_storage contents
+#   --backup               Backup vendor storage to backups/ directory
 #   --verify               Read back after writing to verify
+#   --no-verify            Skip verification after write
 #   --reboot               Reboot device after writing
 #   --flash <update.img>   Flash firmware image after writing (burn mode only)
 #   --noreset              Don't reset device after flash
@@ -53,6 +59,7 @@ LOADER="${BURN_DIR}/bin/MiniLoaderAll.bin"
 GEN_VS="${BURN_DIR}/lib/gen_vendor_storage.py"
 ADB_TOOL_SRC="${ADB_DIR}/bin/rk_write_tool"
 ADB_TOOL_REMOTE="/data/local/tmp/rk_write_tool"
+BACKUP_DIR="${REPO_DIR}/backups"
 PYTHON3="${PYTHON3:-python3}"
 
 # vendor_storage eMMC location (from kernel sdmmc_vendor_storage.c)
@@ -78,7 +85,9 @@ step()  { echo -e "${CYAN}[STEP]${NC} $*"; }
 # --- Temp files ---
 TMP_DIR=""
 cleanup() {
-    [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]] && rm -rf "$TMP_DIR"
+    if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
+        rm -rf "$TMP_DIR"
+    fi
 }
 trap cleanup EXIT
 
@@ -88,7 +97,9 @@ WIFI_MAC=""
 LAN_MAC=""
 BT_MAC=""
 DO_READ=0
+DO_BACKUP=0
 VERIFY=0
+NO_VERIFY=0
 REBOOT=0
 FLASH_IMAGE=""
 NORESET=0
@@ -124,7 +135,9 @@ while [[ $# -gt 0 ]]; do
         --lan)       LAN_MAC="$2";     shift 2 ;;
         --bt)        BT_MAC="$2";      shift 2 ;;
         --read)      DO_READ=1;        shift   ;;
+        --backup)    DO_BACKUP=1;      shift   ;;
         --verify)    VERIFY=1;         shift   ;;
+        --no-verify) NO_VERIFY=1;      shift   ;;
         --reboot)    REBOOT=1;         shift   ;;
         --flash)     FLASH_IMAGE="$2"; shift 2 ;;
         --noreset)   NORESET=1;        shift   ;;
@@ -135,8 +148,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 # --- Validate args ---
-if [[ $DO_READ -eq 0 && -z "$SN" && -z "$WIFI_MAC" && -z "$LAN_MAC" && -z "$BT_MAC" && -z "$FLASH_IMAGE" ]]; then
-    echo -e "${BOLD}rktool.sh${NC} — Unified Rockchip SN/MAC Writer"
+if [[ $DO_READ -eq 0 && $DO_BACKUP -eq 0 && -z "$SN" && -z "$WIFI_MAC" && -z "$LAN_MAC" && -z "$BT_MAC" && -z "$FLASH_IMAGE" ]]; then
+    echo -e "${BOLD}rktool.sh${NC} — Unified Rockchip SN/MAC Writer v2.0"
     echo ""
     echo "Usage: $0 [options]"
     echo ""
@@ -148,7 +161,9 @@ if [[ $DO_READ -eq 0 && -z "$SN" && -z "$WIFI_MAC" && -z "$LAN_MAC" && -z "$BT_M
     echo ""
     echo "Actions:"
     echo "  --read                 Read & display current values"
+    echo "  --backup               Backup vendor storage"
     echo "  --verify               Read back after write to verify"
+    echo "  --no-verify            Skip verification after write"
     echo "  --reboot               Reboot device after write"
     echo "  --flash <update.img>   Flash firmware after write (burn mode)"
     echo ""
@@ -160,6 +175,7 @@ if [[ $DO_READ -eq 0 && -z "$SN" && -z "$WIFI_MAC" && -z "$LAN_MAC" && -z "$BT_M
     echo "Examples:"
     echo "  $0 --sn 02000001 --wifi AA:BB:CC:DD:EE:01 --verify"
     echo "  $0 --read"
+    echo "  $0 --backup"
     echo "  $0 --sn 02000001 --flash update.img --reboot"
     exit 1
 fi
@@ -228,7 +244,32 @@ burn_read() {
     fi
 }
 
+burn_backup() {
+    mkdir -p "$BACKUP_DIR"
+    local ts
+    ts=$(date +"%Y%m%d_%H%M%S")
+    local backup_file="${BACKUP_DIR}/vendor_storage_burn_${ts}.bin"
+    step "Backing up vendor_storage (512 sectors = 256KB) to $backup_file..."
+
+    if [[ $DRY_RUN -eq 1 ]]; then
+        echo "[DRY-RUN] $UPGRADE_TOOL rl $VENDOR_LBA $VENDOR_TOTAL_SECTORS $backup_file"
+        return
+    fi
+
+    if "$UPGRADE_TOOL" rl "$VENDOR_LBA" "$VENDOR_TOTAL_SECTORS" "$backup_file" 2>&1; then
+        local sz
+        sz=$(wc -c < "$backup_file" | tr -d ' ')
+        info "Backup saved: $backup_file ($sz bytes)"
+        "$PYTHON3" "$GEN_VS" --dump "$backup_file" 2>/dev/null || true
+    else
+        error "Failed to create vendor_storage backup via upgrade_tool"
+        return 1
+    fi
+}
+
 burn_write() {
+    mkdir -p "$BACKUP_DIR"
+
     # If Maskrom, download boot first to enter Loader mode
     if [[ "$DEVICE_MODE" == "Maskrom" ]]; then
         if [[ $DRY_RUN -eq 1 ]]; then
@@ -270,11 +311,16 @@ burn_write() {
         return
     fi
 
-    # Step 1: Read existing vendor_storage
+    # Step 1: Read existing vendor_storage & backup
     step "Reading existing vendor_storage from LBA $VENDOR_LBA..."
     if "$UPGRADE_TOOL" rl "$VENDOR_LBA" "$VENDOR_SECTORS_PER_COPY" "$vs_existing" 2>&1; then
         info "Read existing vendor_storage OK"
         "$PYTHON3" "$GEN_VS" --dump "$vs_existing" 2>/dev/null || warn "(no valid existing data, starting fresh)"
+        # Auto-backup
+        local ts
+        ts=$(date +"%Y%m%d_%H%M%S")
+        cp "$vs_existing" "${BACKUP_DIR}/vendor_before_write_${ts}.bin"
+        info "Auto-saved backup to ${BACKUP_DIR}/vendor_before_write_${ts}.bin"
     else
         warn "Failed to read existing — will write fresh (no merge)"
         touch "$vs_existing"
@@ -320,15 +366,22 @@ adb_push_tool() {
         exit 1
     fi
 
-    # Check if already on device
-    local check
-    check=$(adb shell "ls -la $ADB_TOOL_REMOTE 2>/dev/null" 2>&1) || true
-    if echo "$check" | grep -q "rk_write_tool"; then
-        info "rk_write_tool already on device."
+    # Check if tool on device matches local hash
+    local need_push=1
+    local local_hash remote_hash
+    local_hash=$(shasum -a 256 "$ADB_TOOL_SRC" 2>/dev/null | awk '{print $1}')
+    remote_hash=$(adb shell "sha256sum $ADB_TOOL_REMOTE 2>/dev/null" | awk '{print $1}')
+
+    if [[ -n "$local_hash" && "$local_hash" == "$remote_hash" ]]; then
+        need_push=0
+    fi
+
+    if [[ $need_push -eq 0 ]]; then
+        info "rk_write_tool on device is up to date."
         return 0
     fi
 
-    step "Pushing rk_write_tool to device..."
+    step "Pushing rk_write_tool (v2.0) to device..."
     if [[ $DRY_RUN -eq 1 ]]; then
         echo "[DRY-RUN] adb push $ADB_TOOL_SRC $ADB_TOOL_REMOTE"
         echo "[DRY-RUN] adb shell chmod +x $ADB_TOOL_REMOTE"
@@ -337,7 +390,7 @@ adb_push_tool() {
 
     adb push "$ADB_TOOL_SRC" "$ADB_TOOL_REMOTE" 2>&1
     adb shell "chmod +x $ADB_TOOL_REMOTE" 2>&1
-    info "rk_write_tool pushed."
+    info "rk_write_tool pushed successfully."
 }
 
 adb_get_root() {
@@ -347,7 +400,6 @@ adb_get_root() {
     if echo "$r" | grep -qiE "restarting|already running"; then
         info "adb root: OK"
         sleep 2
-        # Wait for device to come back
         adb wait-for-device 2>/dev/null || true
         return 0
     fi
@@ -362,36 +414,89 @@ adb_get_root() {
 }
 
 adb_read() {
-    step "Reading current values from device..."
-    echo ""
+    step "Reading hardware vendor storage (/dev/vendor_storage)..."
+    adb_push_tool
+    local has_su=""
+    local r
+    r=$(adb root 2>&1) || true
+    if echo "$r" | grep -qiE "restarting|already running"; then
+        sleep 2
+        adb wait-for-device 2>/dev/null || true
+    else
+        r=$(adb shell "su -c id" 2>&1) || true
+        if echo "$r" | grep -q "uid=0"; then
+            has_su="su -c"
+        fi
+    fi
 
     if [[ $DRY_RUN -eq 1 ]]; then
+        echo "[DRY-RUN] adb shell $has_su $ADB_TOOL_REMOTE read all"
         echo "[DRY-RUN] adb shell getprop ro.serialno"
-        echo "[DRY-RUN] adb shell cat /sys/class/net/wlan0/address"
-        echo "[DRY-RUN] adb shell cat /sys/class/net/eth0/address"
-        echo "[DRY-RUN] adb shell settings get secure bluetooth_address"
         return
     fi
 
-    # SN
-    local sn_val
+    # 1. Read directly from NV-storage hardware driver
+    if [[ -n "$has_su" ]]; then
+        adb shell "su -c '$ADB_TOOL_REMOTE read all'" 2>&1 || true
+    else
+        adb shell "$ADB_TOOL_REMOTE read all" 2>&1 || true
+    fi
+
+    echo ""
+    step "Current Android OS Boot Properties (Active in memory):"
+    local sn_val boot_sn wifi_val lan_val bt_val
     sn_val=$(adb shell getprop ro.serialno 2>/dev/null | tr -d '\r\n') || true
-    echo -e "  ${BOLD}SN${NC}       ${sn_val:-<empty>}"
-
-    # WiFi MAC
-    local wifi_val
+    boot_sn=$(adb shell getprop ro.boot.serialno 2>/dev/null | tr -d '\r\n') || true
     wifi_val=$(adb shell "cat /sys/class/net/wlan0/address 2>/dev/null || cat /sys/class/net/wifi0/address 2>/dev/null" 2>/dev/null | tr -d '\r\n') || true
-    echo -e "  ${BOLD}WiFi MAC${NC} ${wifi_val:-<not found>}"
-
-    # LAN MAC
-    local lan_val
     lan_val=$(adb shell "cat /sys/class/net/eth0/address 2>/dev/null" 2>/dev/null | tr -d '\r\n') || true
-    echo -e "  ${BOLD}LAN MAC${NC}  ${lan_val:-<not found>}"
-
-    # BT MAC
-    local bt_val
     bt_val=$(adb shell "settings get secure bluetooth_address 2>/dev/null" 2>/dev/null | tr -d '\r\n') || true
-    echo -e "  ${BOLD}BT MAC${NC}   ${bt_val:-<not found>}"
+
+    echo -e "  ${BOLD}ro.serialno${NC}       ${sn_val:-<empty>}"
+    [[ -n "$boot_sn" ]] && echo -e "  ${BOLD}ro.boot.serialno${NC}  ${boot_sn}"
+    echo -e "  ${BOLD}WiFi (wlan0)${NC}      ${wifi_val:-<not found>}"
+    echo -e "  ${BOLD}LAN (eth0)${NC}        ${lan_val:-<not found>}"
+    echo -e "  ${BOLD}BT (settings)${NC}     ${bt_val:-<not found>}"
+
+    if [[ $VERIFY -eq 1 ]]; then
+        echo ""
+        info "Tip: Hardware vendor storage is updated! Android OS boot properties (ro.serialno) take effect upon reboot."
+    fi
+}
+
+adb_backup() {
+    mkdir -p "$BACKUP_DIR"
+    local ts
+    ts=$(date +"%Y%m%d_%H%M%S")
+    local backup_file="${BACKUP_DIR}/vendor_storage_adb_${ts}.txt"
+    step "Backing up vendor_storage to $backup_file..."
+
+    adb_push_tool
+    local has_su=""
+    local r
+    r=$(adb root 2>&1) || true
+    if echo "$r" | grep -qiE "restarting|already running"; then
+        sleep 2
+        adb wait-for-device 2>/dev/null || true
+    else
+        r=$(adb shell "su -c id" 2>&1) || true
+        if echo "$r" | grep -q "uid=0"; then
+            has_su="su -c"
+        fi
+    fi
+
+    if [[ $DRY_RUN -eq 1 ]]; then
+        echo "[DRY-RUN] adb shell $has_su $ADB_TOOL_REMOTE read all > $backup_file"
+        return
+    fi
+
+    if [[ -n "$has_su" ]]; then
+        adb shell "su -c '$ADB_TOOL_REMOTE read all'" > "$backup_file" 2>&1
+    else
+        adb shell "$ADB_TOOL_REMOTE read all" > "$backup_file" 2>&1
+    fi
+
+    info "Backup saved: $backup_file"
+    cat "$backup_file"
 }
 
 adb_write() {
@@ -419,67 +524,87 @@ adb_write() {
         fi
     fi
 
+    # Safety check on SN prefix change (affects U-Boot DTB selection)
+    if [[ -n "$SN" && $DRY_RUN -eq 0 ]]; then
+        local current_sn
+        current_sn=$(adb shell getprop ro.serialno 2>/dev/null | tr -d '\r\n') || true
+        if [[ -n "$current_sn" && ${#current_sn} -ge 4 && ${#SN} -ge 4 ]]; then
+            local old_prefix="${current_sn:0:4}"
+            local new_prefix="${SN:0:4}"
+            if [[ "$old_prefix" != "$new_prefix" ]]; then
+                warn "Notice: Serial number prefix is changing from '$old_prefix' to '$new_prefix'!"
+                warn "Rockchip U-Boot selects device tree (DTB) based on the first 4 characters of the SN."
+                warn "Please ensure your device's U-Boot image contains the mapping for '$new_prefix' to avoid boot failure."
+            fi
+        fi
+    fi
+
+    local verify_flag=""
+    if [[ $NO_VERIFY -eq 1 ]]; then
+        verify_flag="--no-verify"
+    fi
+
     # Write each value
     if [[ -n "$SN" ]]; then
         step "Writing SN '$SN'..."
         if [[ $DRY_RUN -eq 1 ]]; then
-            echo "[DRY-RUN] adb shell $has_su $ADB_TOOL_REMOTE sn \"$SN\""
+            echo "[DRY-RUN] adb shell $has_su $ADB_TOOL_REMOTE sn \"$SN\" $verify_flag"
         else
             if [[ -n "$has_su" ]]; then
-                adb shell "su -c '$ADB_TOOL_REMOTE sn \"$SN\"'" 2>&1
+                adb shell "su -c '$ADB_TOOL_REMOTE sn \"$SN\" $verify_flag'" 2>&1
             else
-                adb shell "$ADB_TOOL_REMOTE sn \"$SN\"" 2>&1
+                adb shell "$ADB_TOOL_REMOTE sn \"$SN\" $verify_flag" 2>&1
             fi
-            info "SN written."
+            info "SN write command finished."
         fi
     fi
 
     if [[ -n "$WIFI_MAC" ]]; then
         step "Writing WiFi MAC '$WIFI_MAC'..."
         if [[ $DRY_RUN -eq 1 ]]; then
-            echo "[DRY-RUN] adb shell $has_su $ADB_TOOL_REMOTE wifi \"$WIFI_MAC\""
+            echo "[DRY-RUN] adb shell $has_su $ADB_TOOL_REMOTE wifi \"$WIFI_MAC\" $verify_flag"
         else
             if [[ -n "$has_su" ]]; then
-                adb shell "su -c '$ADB_TOOL_REMOTE wifi \"$WIFI_MAC\"'" 2>&1
+                adb shell "su -c '$ADB_TOOL_REMOTE wifi \"$WIFI_MAC\" $verify_flag'" 2>&1
             else
-                adb shell "$ADB_TOOL_REMOTE wifi \"$WIFI_MAC\"" 2>&1
+                adb shell "$ADB_TOOL_REMOTE wifi \"$WIFI_MAC\" $verify_flag" 2>&1
             fi
-            info "WiFi MAC written."
+            info "WiFi MAC write command finished."
         fi
     fi
 
     if [[ -n "$LAN_MAC" ]]; then
         step "Writing LAN MAC '$LAN_MAC'..."
         if [[ $DRY_RUN -eq 1 ]]; then
-            echo "[DRY-RUN] adb shell $has_su $ADB_TOOL_REMOTE lan \"$LAN_MAC\""
+            echo "[DRY-RUN] adb shell $has_su $ADB_TOOL_REMOTE lan \"$LAN_MAC\" $verify_flag"
         else
             if [[ -n "$has_su" ]]; then
-                adb shell "su -c '$ADB_TOOL_REMOTE lan \"$LAN_MAC\"'" 2>&1
+                adb shell "su -c '$ADB_TOOL_REMOTE lan \"$LAN_MAC\" $verify_flag'" 2>&1
             else
-                adb shell "$ADB_TOOL_REMOTE lan \"$LAN_MAC\"" 2>&1
+                adb shell "$ADB_TOOL_REMOTE lan \"$LAN_MAC\" $verify_flag" 2>&1
             fi
-            info "LAN MAC written."
+            info "LAN MAC write command finished."
         fi
     fi
 
     if [[ -n "$BT_MAC" ]]; then
         step "Writing BT MAC '$BT_MAC'..."
         if [[ $DRY_RUN -eq 1 ]]; then
-            echo "[DRY-RUN] adb shell $has_su $ADB_TOOL_REMOTE bt \"$BT_MAC\""
+            echo "[DRY-RUN] adb shell $has_su $ADB_TOOL_REMOTE bt \"$BT_MAC\" $verify_flag"
         else
             if [[ -n "$has_su" ]]; then
-                adb shell "su -c '$ADB_TOOL_REMOTE bt \"$BT_MAC\"'" 2>&1
+                adb shell "su -c '$ADB_TOOL_REMOTE bt \"$BT_MAC\" $verify_flag'" 2>&1
             else
-                adb shell "$ADB_TOOL_REMOTE bt \"$BT_MAC\"" 2>&1
+                adb shell "$ADB_TOOL_REMOTE bt \"$BT_MAC\" $verify_flag" 2>&1
             fi
-            info "BT MAC written."
+            info "BT MAC write command finished."
         fi
     fi
 
-    # Verify
+    # Additional user verification display
     if [[ $VERIFY -eq 1 ]]; then
         echo ""
-        step "Verifying (reading back)..."
+        step "Verifying (reading back all status)..."
         adb_read
     fi
 }
@@ -491,9 +616,9 @@ TMP_DIR=$(mktemp -d /tmp/rktool.XXXXXX)
 
 # --- Print summary ---
 echo -e "${BOLD}========================================${NC}"
-echo -e "${BOLD}  rktool — Rockchip SN/MAC Writer${NC}"
+echo -e "${BOLD}  rktool v2.0 — Rockchip SN/MAC Writer${NC}"
 echo -e "${BOLD}========================================${NC}"
-if [[ $DO_READ -eq 0 ]]; then
+if [[ $DO_READ -eq 0 && $DO_BACKUP -eq 0 ]]; then
     [[ -n "$SN" ]]       && echo "  SN:       $SN"
     [[ -n "$WIFI_MAC" ]] && echo "  WiFi MAC: $WIFI_MAC"
     [[ -n "$LAN_MAC" ]]  && echo "  LAN MAC:  $LAN_MAC"
@@ -533,6 +658,20 @@ esac
 echo ""
 
 # --- Route to appropriate handler ---
+if [[ $DO_BACKUP -eq 1 ]]; then
+    case "$DEVICE_MODE" in
+        Maskrom|Loader)
+            burn_backup
+            ;;
+        ADB)
+            adb_backup
+            ;;
+    esac
+    echo ""
+    info "=== Backup complete ==="
+    exit 0
+fi
+
 if [[ $DO_READ -eq 1 ]]; then
     case "$DEVICE_MODE" in
         Maskrom|Loader)
