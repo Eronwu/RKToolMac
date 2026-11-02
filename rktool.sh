@@ -39,6 +39,7 @@
 #   --flash <update.img>   Flash firmware image after writing (burn mode only)
 #   --noreset              Don't reset device after flash
 #   --dry-run              Show commands without executing
+#   -s, --serial <serial>  Target specific ADB device by serial number
 #   -h, --help             Show this help
 #
 # Vendor storage IDs:
@@ -54,10 +55,40 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
 BURN_DIR="${REPO_DIR}/BurnToolMac"
 ADB_DIR="${REPO_DIR}/WriteToolMac"
-UPGRADE_TOOL="${BURN_DIR}/bin/upgrade_tool"
-LOADER="${BURN_DIR}/bin/MiniLoaderAll.bin"
-GEN_VS="${BURN_DIR}/lib/gen_vendor_storage.py"
-ADB_TOOL_SRC="${ADB_DIR}/bin/rk_write_tool"
+
+# Adaptive tool resolution (supports both repository layout and flat directory)
+if [[ -f "${ADB_DIR}/bin/rk_write_tool" ]]; then
+    ADB_TOOL_SRC="${ADB_DIR}/bin/rk_write_tool"
+elif [[ -f "${REPO_DIR}/rk_write_tool" ]]; then
+    ADB_TOOL_SRC="${REPO_DIR}/rk_write_tool"
+else
+    ADB_TOOL_SRC="${ADB_DIR}/bin/rk_write_tool"
+fi
+
+if [[ -f "${BURN_DIR}/bin/upgrade_tool" ]]; then
+    UPGRADE_TOOL="${BURN_DIR}/bin/upgrade_tool"
+elif [[ -f "${REPO_DIR}/upgrade_tool" ]]; then
+    UPGRADE_TOOL="${REPO_DIR}/upgrade_tool"
+else
+    UPGRADE_TOOL="${BURN_DIR}/bin/upgrade_tool"
+fi
+
+if [[ -f "${BURN_DIR}/bin/MiniLoaderAll.bin" ]]; then
+    LOADER="${BURN_DIR}/bin/MiniLoaderAll.bin"
+elif [[ -f "${REPO_DIR}/MiniLoaderAll.bin" ]]; then
+    LOADER="${REPO_DIR}/MiniLoaderAll.bin"
+else
+    LOADER="${BURN_DIR}/bin/MiniLoaderAll.bin"
+fi
+
+if [[ -f "${BURN_DIR}/lib/gen_vendor_storage.py" ]]; then
+    GEN_VS="${BURN_DIR}/lib/gen_vendor_storage.py"
+elif [[ -f "${REPO_DIR}/gen_vendor_storage.py" ]]; then
+    GEN_VS="${REPO_DIR}/gen_vendor_storage.py"
+else
+    GEN_VS="${BURN_DIR}/lib/gen_vendor_storage.py"
+fi
+
 ADB_TOOL_REMOTE="/data/local/tmp/rk_write_tool"
 BACKUP_DIR="${REPO_DIR}/backups"
 PYTHON3="${PYTHON3:-python3}"
@@ -104,6 +135,7 @@ REBOOT=0
 FLASH_IMAGE=""
 NORESET=0
 DRY_RUN=0
+ADB_TARGET_SERIAL=""
 
 # --- MAC validation ---
 validate_mac() {
@@ -130,20 +162,21 @@ validate_mac() {
 # --- Parse arguments ---
 while [[ $# -gt 0 ]]; do
     case $1 in
-        --sn)        SN="$2";          shift 2 ;;
-        --wifi)      WIFI_MAC="$2";    shift 2 ;;
-        --lan)       LAN_MAC="$2";     shift 2 ;;
-        --bt)        BT_MAC="$2";      shift 2 ;;
-        --read)      DO_READ=1;        shift   ;;
-        --backup)    DO_BACKUP=1;      shift   ;;
-        --verify)    VERIFY=1;         shift   ;;
-        --no-verify) NO_VERIFY=1;      shift   ;;
-        --reboot)    REBOOT=1;         shift   ;;
-        --flash)     FLASH_IMAGE="$2"; shift 2 ;;
-        --noreset)   NORESET=1;        shift   ;;
-        --dry-run)   DRY_RUN=1;        shift   ;;
-        -h|--help)   head -48 "$0" | tail -n +2; exit 0 ;;
-        *)           error "Unknown option: $1"; exit 1 ;;
+        --sn)          SN="$2";                 shift 2 ;;
+        --wifi)        WIFI_MAC="$2";           shift 2 ;;
+        --lan)         LAN_MAC="$2";            shift 2 ;;
+        --bt)          BT_MAC="$2";             shift 2 ;;
+        --read)        DO_READ=1;               shift   ;;
+        --backup)      DO_BACKUP=1;             shift   ;;
+        --verify)      VERIFY=1;                shift   ;;
+        --no-verify)   NO_VERIFY=1;             shift   ;;
+        --reboot)      REBOOT=1;                shift   ;;
+        --flash)       FLASH_IMAGE="$2";        shift 2 ;;
+        --noreset)     NORESET=1;               shift   ;;
+        --dry-run)     DRY_RUN=1;               shift   ;;
+        -s|--serial)   ADB_TARGET_SERIAL="$2";  shift 2 ;;
+        -h|--help)     head -49 "$0" | tail -n +2; exit 0 ;;
+        *)             error "Unknown option: $1"; exit 1 ;;
     esac
 done
 
@@ -168,6 +201,7 @@ if [[ $DO_READ -eq 0 && $DO_BACKUP -eq 0 && -z "$SN" && -z "$WIFI_MAC" && -z "$L
     echo "  --flash <update.img>   Flash firmware after write (burn mode)"
     echo ""
     echo "Other:"
+    echo "  -s, --serial <serial>  Target specific ADB device serial"
     echo "  --noreset              Don't reset after flash"
     echo "  --dry-run              Preview without executing"
     echo "  -h, --help             This help"
@@ -208,15 +242,92 @@ detect_mode() {
     if command -v adb &>/dev/null; then
         local adb_result
         adb_result=$(adb devices 2>&1) || true
-        if echo "$adb_result" | grep -qE "^\S+\s+device\s*$"; then
+
+        if [[ -n "$ADB_TARGET_SERIAL" ]]; then
+            if echo "$adb_result" | grep -qE "^${ADB_TARGET_SERIAL}\s+device\s*$"; then
+                DEVICE_MODE="ADB"
+                DEVICE_INFO="$adb_result"
+                return 0
+            else
+                error "Specified ADB device '$ADB_TARGET_SERIAL' not found in online state."
+                echo "$adb_result"
+                exit 1
+            fi
+        fi
+
+        local matched_serial
+        matched_serial=$(echo "$adb_result" | awk '$2=="device"{print $1; exit}')
+        if [[ -n "$matched_serial" ]]; then
             DEVICE_MODE="ADB"
             DEVICE_INFO="$adb_result"
+            ADB_TARGET_SERIAL="$matched_serial"
             return 0
         fi
     fi
 
     DEVICE_MODE="NONE"
     return 1
+}
+
+adb_cmd() {
+    if [[ -n "${ADB_TARGET_SERIAL:-}" ]]; then
+        adb -s "$ADB_TARGET_SERIAL" "$@"
+    else
+        adb "$@"
+    fi
+}
+
+ADB_USE_SU=0
+adb_get_root() {
+    # Check if already running as root
+    local id_res
+    id_res=$(adb_cmd shell id 2>/dev/null) || true
+    if echo "$id_res" | grep -q "uid=0"; then
+        ADB_USE_SU=0
+        return 0
+    fi
+
+    # Try adb root
+    local r
+    r=$(adb_cmd root 2>&1) || true
+    if echo "$r" | grep -qiE "restarting|already running"; then
+        sleep 1
+        adb_cmd wait-for-device 2>/dev/null || true
+        id_res=$(adb_cmd shell id 2>/dev/null) || true
+        if echo "$id_res" | grep -q "uid=0"; then
+            ADB_USE_SU=0
+            return 0
+        fi
+    fi
+
+    # Try su
+    r=$(adb_cmd shell "su -c id" 2>/dev/null) || true
+    if echo "$r" | grep -q "uid=0"; then
+        ADB_USE_SU=1
+        return 0
+    fi
+
+    warn "No root access (neither adb root nor su). Write/Read may fail."
+    ADB_USE_SU=0
+    return 1
+}
+
+adb_exec() {
+    local cmd="$1"
+    if [[ $DRY_RUN -eq 1 ]]; then
+        if [[ "${ADB_USE_SU:-0}" -eq 1 ]]; then
+            echo "[DRY-RUN] adb shell su -c '$cmd'"
+        else
+            echo "[DRY-RUN] adb shell '$cmd'"
+        fi
+        return 0
+    fi
+
+    if [[ "${ADB_USE_SU:-0}" -eq 1 ]]; then
+        adb_cmd shell "su -c '$cmd'" 2>&1
+    else
+        adb_cmd shell "$cmd" 2>&1
+    fi
 }
 
 # ================================================================
@@ -362,7 +473,7 @@ burn_write() {
 # ================================================================
 adb_push_tool() {
     if [[ ! -f "$ADB_TOOL_SRC" ]]; then
-        error "rk_write_tool not found: $ADB_TOOL_SRC"
+        error "rk_write_tool not found at: $ADB_TOOL_SRC"
         exit 1
     fi
 
@@ -370,14 +481,13 @@ adb_push_tool() {
     local need_push=1
     local local_hash remote_hash
     local_hash=$(shasum -a 256 "$ADB_TOOL_SRC" 2>/dev/null | awk '{print $1}')
-    remote_hash=$(adb shell "sha256sum $ADB_TOOL_REMOTE 2>/dev/null" | awk '{print $1}')
+    remote_hash=$(adb_cmd shell "sha256sum $ADB_TOOL_REMOTE 2>/dev/null" | awk '{print $1}')
 
     if [[ -n "$local_hash" && "$local_hash" == "$remote_hash" ]]; then
         need_push=0
     fi
 
     if [[ $need_push -eq 0 ]]; then
-        info "rk_write_tool on device is up to date."
         return 0
     fi
 
@@ -388,68 +498,27 @@ adb_push_tool() {
         return
     fi
 
-    adb push "$ADB_TOOL_SRC" "$ADB_TOOL_REMOTE" 2>&1
-    adb shell "chmod +x $ADB_TOOL_REMOTE" 2>&1
+    adb_cmd push "$ADB_TOOL_SRC" "$ADB_TOOL_REMOTE" 2>&1
+    adb_cmd shell "chmod +x $ADB_TOOL_REMOTE" 2>&1
     info "rk_write_tool pushed successfully."
-}
-
-adb_get_root() {
-    # Try adb root first (userdebug builds)
-    local r
-    r=$(adb root 2>&1) || true
-    if echo "$r" | grep -qiE "restarting|already running"; then
-        info "adb root: OK"
-        sleep 2
-        adb wait-for-device 2>/dev/null || true
-        return 0
-    fi
-    # Try su
-    r=$(adb shell "su -c id" 2>&1) || true
-    if echo "$r" | grep -q "uid=0"; then
-        info "Root via su: OK"
-        return 0
-    fi
-    warn "Could not get root. Write may fail."
-    return 1
 }
 
 adb_read() {
     step "Reading hardware vendor storage (/dev/vendor_storage)..."
     adb_push_tool
-    local has_su=""
-    local r
-    r=$(adb root 2>&1) || true
-    if echo "$r" | grep -qiE "restarting|already running"; then
-        sleep 2
-        adb wait-for-device 2>/dev/null || true
-    else
-        r=$(adb shell "su -c id" 2>&1) || true
-        if echo "$r" | grep -q "uid=0"; then
-            has_su="su -c"
-        fi
-    fi
-
-    if [[ $DRY_RUN -eq 1 ]]; then
-        echo "[DRY-RUN] adb shell $has_su $ADB_TOOL_REMOTE read all"
-        echo "[DRY-RUN] adb shell getprop ro.serialno"
-        return
-    fi
+    adb_get_root
 
     # 1. Read directly from NV-storage hardware driver
-    if [[ -n "$has_su" ]]; then
-        adb shell "su -c '$ADB_TOOL_REMOTE read all'" 2>&1 || true
-    else
-        adb shell "$ADB_TOOL_REMOTE read all" 2>&1 || true
-    fi
+    adb_exec "$ADB_TOOL_REMOTE read all"
 
     echo ""
     step "Current Android OS Boot Properties (Active in memory):"
     local sn_val boot_sn wifi_val lan_val bt_val
-    sn_val=$(adb shell getprop ro.serialno 2>/dev/null | tr -d '\r\n') || true
-    boot_sn=$(adb shell getprop ro.boot.serialno 2>/dev/null | tr -d '\r\n') || true
-    wifi_val=$(adb shell "cat /sys/class/net/wlan0/address 2>/dev/null || cat /sys/class/net/wifi0/address 2>/dev/null" 2>/dev/null | tr -d '\r\n') || true
-    lan_val=$(adb shell "cat /sys/class/net/eth0/address 2>/dev/null" 2>/dev/null | tr -d '\r\n') || true
-    bt_val=$(adb shell "settings get secure bluetooth_address 2>/dev/null" 2>/dev/null | tr -d '\r\n') || true
+    sn_val=$(adb_cmd shell getprop ro.serialno 2>/dev/null | tr -d '\r\n') || true
+    boot_sn=$(adb_cmd shell getprop ro.boot.serialno 2>/dev/null | tr -d '\r\n') || true
+    wifi_val=$(adb_cmd shell "cat /sys/class/net/wlan0/address 2>/dev/null || cat /sys/class/net/wifi0/address 2>/dev/null" 2>/dev/null | tr -d '\r\n') || true
+    lan_val=$(adb_cmd shell "cat /sys/class/net/eth0/address 2>/dev/null" 2>/dev/null | tr -d '\r\n') || true
+    bt_val=$(adb_cmd shell "settings get secure bluetooth_address 2>/dev/null" 2>/dev/null | tr -d '\r\n') || true
 
     echo -e "  ${BOLD}ro.serialno${NC}       ${sn_val:-<empty>}"
     [[ -n "$boot_sn" ]] && echo -e "  ${BOLD}ro.boot.serialno${NC}  ${boot_sn}"
@@ -471,63 +540,27 @@ adb_backup() {
     step "Backing up vendor_storage to $backup_file..."
 
     adb_push_tool
-    local has_su=""
-    local r
-    r=$(adb root 2>&1) || true
-    if echo "$r" | grep -qiE "restarting|already running"; then
-        sleep 2
-        adb wait-for-device 2>/dev/null || true
-    else
-        r=$(adb shell "su -c id" 2>&1) || true
-        if echo "$r" | grep -q "uid=0"; then
-            has_su="su -c"
-        fi
-    fi
+    adb_get_root
 
     if [[ $DRY_RUN -eq 1 ]]; then
-        echo "[DRY-RUN] adb shell $has_su $ADB_TOOL_REMOTE read all > $backup_file"
+        echo "[DRY-RUN] adb_exec '$ADB_TOOL_REMOTE read all' > $backup_file"
         return
     fi
 
-    if [[ -n "$has_su" ]]; then
-        adb shell "su -c '$ADB_TOOL_REMOTE read all'" > "$backup_file" 2>&1
-    else
-        adb shell "$ADB_TOOL_REMOTE read all" > "$backup_file" 2>&1
-    fi
-
+    adb_exec "$ADB_TOOL_REMOTE read all" > "$backup_file"
     info "Backup saved: $backup_file"
     cat "$backup_file"
 }
 
 adb_write() {
     adb_push_tool
+    adb_get_root
     echo ""
-
-    local has_su=""
-
-    # Determine root access method
-    if [[ $DRY_RUN -eq 0 ]]; then
-        local r
-        r=$(adb root 2>&1) || true
-        if echo "$r" | grep -qiE "restarting|already running"; then
-            info "adb root: OK"
-            sleep 2
-            adb wait-for-device 2>/dev/null || true
-        else
-            r=$(adb shell "su -c id" 2>&1) || true
-            if echo "$r" | grep -q "uid=0"; then
-                info "Root via su: OK"
-                has_su="su -c"
-            else
-                warn "No root access. Write may fail."
-            fi
-        fi
-    fi
 
     # Safety check on SN prefix change (affects U-Boot DTB selection)
     if [[ -n "$SN" && $DRY_RUN -eq 0 ]]; then
         local current_sn
-        current_sn=$(adb shell getprop ro.serialno 2>/dev/null | tr -d '\r\n') || true
+        current_sn=$(adb_cmd shell getprop ro.serialno 2>/dev/null | tr -d '\r\n') || true
         if [[ -n "$current_sn" && ${#current_sn} -ge 4 && ${#SN} -ge 4 ]]; then
             local old_prefix="${current_sn:0:4}"
             local new_prefix="${SN:0:4}"
@@ -547,58 +580,26 @@ adb_write() {
     # Write each value
     if [[ -n "$SN" ]]; then
         step "Writing SN '$SN'..."
-        if [[ $DRY_RUN -eq 1 ]]; then
-            echo "[DRY-RUN] adb shell $has_su $ADB_TOOL_REMOTE sn \"$SN\" $verify_flag"
-        else
-            if [[ -n "$has_su" ]]; then
-                adb shell "su -c '$ADB_TOOL_REMOTE sn \"$SN\" $verify_flag'" 2>&1
-            else
-                adb shell "$ADB_TOOL_REMOTE sn \"$SN\" $verify_flag" 2>&1
-            fi
-            info "SN write command finished."
-        fi
+        adb_exec "$ADB_TOOL_REMOTE sn \"$SN\" $verify_flag"
+        info "SN write command finished."
     fi
 
     if [[ -n "$WIFI_MAC" ]]; then
         step "Writing WiFi MAC '$WIFI_MAC'..."
-        if [[ $DRY_RUN -eq 1 ]]; then
-            echo "[DRY-RUN] adb shell $has_su $ADB_TOOL_REMOTE wifi \"$WIFI_MAC\" $verify_flag"
-        else
-            if [[ -n "$has_su" ]]; then
-                adb shell "su -c '$ADB_TOOL_REMOTE wifi \"$WIFI_MAC\" $verify_flag'" 2>&1
-            else
-                adb shell "$ADB_TOOL_REMOTE wifi \"$WIFI_MAC\" $verify_flag" 2>&1
-            fi
-            info "WiFi MAC write command finished."
-        fi
+        adb_exec "$ADB_TOOL_REMOTE wifi \"$WIFI_MAC\" $verify_flag"
+        info "WiFi MAC write command finished."
     fi
 
     if [[ -n "$LAN_MAC" ]]; then
         step "Writing LAN MAC '$LAN_MAC'..."
-        if [[ $DRY_RUN -eq 1 ]]; then
-            echo "[DRY-RUN] adb shell $has_su $ADB_TOOL_REMOTE lan \"$LAN_MAC\" $verify_flag"
-        else
-            if [[ -n "$has_su" ]]; then
-                adb shell "su -c '$ADB_TOOL_REMOTE lan \"$LAN_MAC\" $verify_flag'" 2>&1
-            else
-                adb shell "$ADB_TOOL_REMOTE lan \"$LAN_MAC\" $verify_flag" 2>&1
-            fi
-            info "LAN MAC write command finished."
-        fi
+        adb_exec "$ADB_TOOL_REMOTE lan \"$LAN_MAC\" $verify_flag"
+        info "LAN MAC write command finished."
     fi
 
     if [[ -n "$BT_MAC" ]]; then
         step "Writing BT MAC '$BT_MAC'..."
-        if [[ $DRY_RUN -eq 1 ]]; then
-            echo "[DRY-RUN] adb shell $has_su $ADB_TOOL_REMOTE bt \"$BT_MAC\" $verify_flag"
-        else
-            if [[ -n "$has_su" ]]; then
-                adb shell "su -c '$ADB_TOOL_REMOTE bt \"$BT_MAC\" $verify_flag'" 2>&1
-            else
-                adb shell "$ADB_TOOL_REMOTE bt \"$BT_MAC\" $verify_flag" 2>&1
-            fi
-            info "BT MAC write command finished."
-        fi
+        adb_exec "$ADB_TOOL_REMOTE bt \"$BT_MAC\" $verify_flag"
+        info "BT MAC write command finished."
     fi
 
     # Additional user verification display
@@ -652,7 +653,7 @@ case "$DEVICE_MODE" in
         echo -e "  ${BOLD}Mode: Burn (Loader)${NC} — direct wl"
         ;;
     ADB)
-        echo -e "  ${BOLD}Mode: ADB (Android booted)${NC} — push rk_write_tool"
+        echo -e "  ${BOLD}Mode: ADB (Device: ${ADB_TARGET_SERIAL:-default})${NC} — push rk_write_tool"
         ;;
 esac
 echo ""
@@ -730,7 +731,7 @@ if [[ $REBOOT -eq 1 ]]; then
     if [[ $DRY_RUN -eq 1 ]]; then
         case "$DEVICE_MODE" in
             Maskrom|Loader) echo "[DRY-RUN] $UPGRADE_TOOL rd 0" ;;
-            ADB)            echo "[DRY-RUN] adb reboot" ;;
+            ADB)            echo "[DRY-RUN] adb_cmd reboot" ;;
         esac
     else
         case "$DEVICE_MODE" in
@@ -738,7 +739,7 @@ if [[ $REBOOT -eq 1 ]]; then
                 "$UPGRADE_TOOL" rd 0 2>&1 || true
                 ;;
             ADB)
-                adb reboot 2>&1 || true
+                adb_cmd reboot 2>&1 || true
                 ;;
         esac
     fi

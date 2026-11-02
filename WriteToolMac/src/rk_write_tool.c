@@ -36,6 +36,7 @@
  * 2. Full read / query support (read specific types or dump all items).
  * 3. Raw mode output option (--raw) for easy shell scripting integration.
  * 4. Safety warning when changing SN prefix, which alters U-Boot DTB selection.
+ * 5. Clean hex formatting for binary data items.
  */
 
 #include <stdio.h>
@@ -123,6 +124,17 @@ static void format_mac_string(const uint8_t *bytes, int len, char *out, size_t o
         if (written < 0 || (size_t)(pos + written) >= out_len) break;
         pos += written;
     }
+}
+
+/* Check if buffer contains only printable ASCII characters */
+static int is_printable_string(const uint8_t *buf, int len) {
+    if (len <= 0) return 0;
+    for (int i = 0; i < len; i++) {
+        if (!isprint(buf[i]) && buf[i] != '\0' && buf[i] != '\n' && buf[i] != '\r' && buf[i] != '\t') {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 /* Map string type or numeric ID to ID and attributes */
@@ -240,9 +252,12 @@ static int do_read_one(int fd, int id, const char *name, int is_mac, int raw) {
             char mac_str[32];
             format_mac_string(buf, len, mac_str, sizeof(mac_str));
             printf("%s\n", mac_str);
-        } else {
+        } else if (is_printable_string(buf, len)) {
             buf[len] = '\0';
             printf("%s\n", (char *)buf);
+        } else {
+            for (int i = 0; i < len; i++) printf("%02X", buf[i]);
+            printf("\n");
         }
         return 0;
     }
@@ -253,9 +268,15 @@ static int do_read_one(int fd, int id, const char *name, int is_mac, int raw) {
         printf("  [%-8s] ID=%-2d : %s (Raw: %02X%02X%02X%02X%02X%02X)\n",
                name, id, mac_str,
                buf[0], buf[1], buf[2], buf[3], buf[4], buf[5]);
-    } else {
+    } else if (is_printable_string(buf, len)) {
         buf[len] = '\0';
         printf("  [%-8s] ID=%-2d : \"%s\" (%d bytes)\n", name, id, (char *)buf, len);
+    } else {
+        printf("  [%-8s] ID=%-2d : Hex(", name, id);
+        for (int i = 0; i < len; i++) {
+            printf("%02X%s", buf[i], (i == len - 1) ? "" : ":");
+        }
+        printf(") (%d bytes)\n", len);
     }
     return 0;
 }
